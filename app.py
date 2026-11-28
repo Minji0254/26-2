@@ -85,7 +85,7 @@ def ask_elapsed_hours() -> float:
 def ask_previous_result() -> int:
     """이전 복습에서 정답을 맞혔는지 1 또는 0으로 반환합니다."""
     while True:
-        answer = input("지난 복습에서 정답을 맞혔나요? (예/아니요): ")
+        answer = input("직전 복습에서 핵심 내용을 막힘없이 떠올렸나요? (예/아니요): ")
         answer = answer.strip().lower()
         if answer in {"예", "네", "yes", "y", "1"}:
             return 1
@@ -239,6 +239,97 @@ def create_daily_review_plan(model) -> None:
     print("참고: 기억률은 학습 데이터에 기반한 예상치이며 실제 기억률과 다를 수 있습니다.")
 
 
+def collect_review_scenarios(days_until_exam: int) -> list[dict]:
+    """시험 전 복습 시나리오를 입력받습니다. 0은 오늘, '없음'은 복습하지 않음입니다."""
+    scenario_count = ask_integer("비교할 시나리오 수 (2개 이상): ", minimum=2)
+    scenarios = []
+
+    while len(scenarios) < scenario_count:
+        scenario_number = len(scenarios) + 1
+        value = input(
+            f"{scenario_number}번째 시나리오 "
+            f"(복습일: 0=오늘, 1 =내일, 2=모레 이후 또는 '없음'): "
+        ).strip().lower()
+
+        if value in {"없음", "복습 없음", "방치"}:
+            review_day = None
+            label = "복습 없이 방치"
+        else:
+            try:
+                review_day = int(value)
+            except ValueError:
+                print("0 이상의 일수 또는 '없음'을 입력해 주세요.")
+                continue
+
+            if review_day < 0 or review_day >= days_until_exam:
+                print(f"복습일은 0일부터 시험 전날({days_until_exam - 1}일 뒤)까지 입력해 주세요.")
+                continue
+
+            label = "오늘 복습" if review_day == 0 else f"{review_day}일 뒤 복습"
+
+        if any(scenario["review_day"] == review_day for scenario in scenarios):
+            print("이미 입력한 시나리오입니다. 다른 복습 시점을 입력해 주세요.")
+            continue
+
+        scenarios.append({"review_day": review_day, "label": label})
+
+    return scenarios
+
+
+def simulate_review_scenarios(model) -> None:
+    """여러 복습 시나리오의 시험 당일 예상 기억률을 비교합니다."""
+    print("\n--- 복습 시점별 기억 유지 비교 시뮬레이션 ---")
+    unit = collect_unit_data()
+    days_until_exam = ask_integer("시험일까지 남은 일수: ", minimum=1)
+    scenarios = collect_review_scenarios(days_until_exam)
+
+    results = []
+    for scenario in scenarios:
+        simulated_unit = unit.copy()
+        review_day = scenario["review_day"]
+
+        if review_day is None:
+            # 복습하지 않으면 마지막 복습 이후 시간만 시험일까지 늘어납니다.
+            simulated_unit["hours_since_last"] += days_until_exam * 24
+        else:
+            # 복습을 하면 복습 횟수를 늘리고, 정답을 맞힌 것으로 가정합니다.
+            simulated_unit["hours_since_last"] = (days_until_exam - review_day) * 24
+            simulated_unit["review_count"] += 1
+            simulated_unit["prev_correct"] = 1
+
+        results.append(
+            {
+                "label": scenario["label"],
+                "predicted_rate": predict_retention(model, simulated_unit),
+            }
+        )
+
+    no_review_result = next(
+        (result for result in results if result["label"] == "복습 없이 방치"),
+        None,
+    )
+    results.sort(key=lambda result: result["predicted_rate"], reverse=True)
+
+    print(f"\n--- 시험일까지 {days_until_exam}일 남았을 때의 예상 결과 ---")
+    print("시나리오 | 시험 당일 예상 기억 유지율 | 복습 없음 대비")
+    print("-" * 64)
+    for result in results:
+        if no_review_result is None:
+            difference = "-"
+        else:
+            change = result["predicted_rate"] - no_review_result["predicted_rate"]
+            difference = f"{change:+.1f}%p"
+        print(
+            f"{result['label']} | {result['predicted_rate']:.1f}% | {difference}"
+        )
+
+    print(
+        "가정: 시험 전 복습을 하면 복습 횟수가 1회 늘고, "
+        "그 복습에서는 정답을 맞힌 것으로 계산합니다."
+    )
+    print("참고: 학습 데이터에 기반한 예상치이며 실제 기억률과 다를 수 있습니다.")
+
+
 def main() -> None:
     """명령줄 메뉴를 실행합니다."""
     if not MODEL_PATH.is_file():
@@ -255,6 +346,7 @@ def main() -> None:
         print("\n=== 학습 도우미 ===")
         print("1. 단원별 기억 유지율 및 망각 위험 예측")
         print("2. 오늘의 우선 복습 목록 만들기")
+        print("3. 복습 시점별 기억 유지 비교 시뮬레이션")
         print("0. 종료")
         choice = input("메뉴를 선택하세요: ").strip()
 
@@ -262,11 +354,13 @@ def main() -> None:
             predict_memory_rate(model)
         elif choice == "2":
             create_daily_review_plan(model)
+        elif choice == "3":
+            simulate_review_scenarios(model)
         elif choice == "0":
             print("프로그램을 종료합니다.")
             break
         else:
-            print("올바른 메뉴 번호를 입력해 주세요 (1, 2 또는 0).")
+            print("올바른 메뉴 번호를 입력해 주세요 (1, 2, 3 또는 0).")
 
 
 if __name__ == "__main__":
