@@ -1,0 +1,175 @@
+from datetime import date, datetime, time
+import math
+from pathlib import Path
+import sys
+
+import joblib
+import pandas as pd
+
+
+MODEL_PATH = Path(__file__).parent / "model.joblib"
+
+
+def ask_non_empty(prompt: str) -> str:
+    """비어 있지 않은 문자열을 입력받습니다."""
+    while True:
+        value = input(prompt).strip()
+        if value:
+            return value
+        print("입력값을 비워 둘 수 없습니다. 다시 입력해 주세요.")
+
+
+def ask_number(prompt: str, minimum: float = 0) -> float:
+    """최솟값 이상의 숫자를 입력받습니다."""
+    while True:
+        try:
+            value = float(input(prompt).strip())
+        except ValueError:
+            print("숫자를 입력해 주세요.")
+            continue
+
+        if not math.isfinite(value):
+            print("유효한 숫자를 입력해 주세요.")
+            continue
+        if value < minimum:
+            print(f"{minimum} 이상의 값을 입력해 주세요.")
+            continue
+        return value
+
+
+def ask_integer(prompt: str, minimum: int = 0) -> int:
+    """최솟값 이상의 정수를 입력받습니다."""
+    while True:
+        try:
+            value = int(input(prompt).strip())
+        except ValueError:
+            print("정수를 입력해 주세요.")
+            continue
+
+        if value < minimum:
+            print(f"{minimum} 이상의 값을 입력해 주세요.")
+            continue
+        return value
+
+
+def ask_elapsed_hours() -> float:
+    """마지막 복습 날짜 또는 경과 시간으로부터 지난 시간을 계산합니다."""
+    while True:
+        print("\n마지막 복습 시점을 어떻게 입력하시겠어요?")
+        print("1. 마지막 복습 날짜 입력 (YYYY-MM-DD)")
+        print("2. 경과 시간 입력 (시간 단위)")
+        choice = input("1 또는 2를 선택하세요: ").strip()
+
+        if choice == "1":
+            date_text = input("마지막 복습 날짜: ").strip()
+            try:
+                review_date = date.fromisoformat(date_text)
+            except ValueError:
+                print("날짜를 YYYY-MM-DD 형식으로 입력해 주세요.")
+                continue
+
+            now = datetime.now()
+            if review_date > now.date():
+                print("미래 날짜는 입력할 수 없습니다.")
+                continue
+
+            review_time = datetime.combine(review_date, time.min)
+            return (now - review_time).total_seconds() / 3600
+
+        if choice == "2":
+            return ask_number("마지막 복습 후 몇 시간이 지났나요? ")
+
+        print("1 또는 2를 선택해 주세요.")
+
+
+def ask_previous_result() -> int:
+    """이전 복습에서 정답을 맞혔는지 1 또는 0으로 반환합니다."""
+    while True:
+        answer = input("지난 복습에서 정답을 맞혔나요? (예/아니요): ")
+        answer = answer.strip().lower()
+        if answer in {"예", "네", "yes", "y", "1"}:
+            return 1
+        if answer in {"아니요", "아니오", "아니", "no", "n", "0"}:
+            return 0
+        print("‘예’ 또는 ‘아니요’로 입력해 주세요.")
+
+
+def predict_memory_rate(model) -> None:
+    """단원 정보를 입력받아 예상 기억률과 복습 위험도를 출력합니다."""
+    print("\n--- 단원별 기억 유지율 예측 ---")
+    subject = ask_non_empty("과목명: ")
+    topic = ask_non_empty("단원명: ")
+    hours_since_last = ask_elapsed_hours()
+    review_count = ask_integer("누적 복습 횟수: ")
+
+    while True:
+        difficulty = ask_integer("난이도 (1~5): ", minimum=1)
+        if difficulty <= 5:
+            break
+        print("난이도는 1부터 5까지 입력해 주세요.")
+
+    prev_correct = ask_previous_result()
+
+    # 입력 열의 이름과 순서는 train.py에서 사용한 데이터와 맞춥니다.
+    features = pd.DataFrame(
+        [
+            {
+                "hours_since_last": hours_since_last,
+                "review_count": review_count,
+                "difficulty": difficulty,
+                "prev_correct": prev_correct,
+            }
+        ]
+    )
+    predicted_rate = float(model.predict(features)[0])
+    # 회귀 모델이 0~100 범위를 벗어난 값을 내면 백분율 범위로 제한합니다.
+    predicted_rate = max(0.0, min(100.0, predicted_rate))
+
+    if predicted_rate <= 50:
+        risk = "높음"
+        advice = "가능한 한 빨리 이 단원을 복습하는 것이 좋습니다."
+    elif predicted_rate <= 70:
+        risk = "보통"
+        advice = "가까운 시일 안에 이 단원을 복습하도록 계획해 보세요."
+    else:
+        risk = "낮음"
+        advice = "기억 유지율이 양호합니다. 평소 복습 계획을 이어가세요."
+
+    print("\n--- 예측 결과 ---")
+    print(f"과목: {subject}")
+    print(f"단원: {topic}")
+    print(f"현재 예상 기억 유지율: {predicted_rate:.1f}%")
+    print(f"복습 시급도(망각 위험): {risk}")
+    print(advice)
+    print("참고: 학습 데이터에 기반한 예상치이며 실제 기억률과 다를 수 있습니다.")
+
+
+def main() -> None:
+    """명령줄 메뉴를 실행합니다."""
+    if not MODEL_PATH.is_file():
+        print(
+            f"오류: 모델 파일을 찾을 수 없습니다: {MODEL_PATH}\n"
+            "먼저 train.py를 실행해 모델을 만들어 주세요.",
+            file=sys.stderr,
+        )
+        return
+
+    model = joblib.load(MODEL_PATH)
+
+    while True:
+        print("\n=== 학습 도우미 ===")
+        print("1. 단원별 기억 유지율 및 망각 위험 예측")
+        print("0. 종료")
+        choice = input("메뉴를 선택하세요: ").strip()
+
+        if choice == "1":
+            predict_memory_rate(model)
+        elif choice == "0":
+            print("프로그램을 종료합니다.")
+            break
+        else:
+            print("올바른 메뉴 번호를 입력해 주세요 (1 또는 0).")
+
+
+if __name__ == "__main__":
+    main()
