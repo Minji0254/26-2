@@ -94,36 +94,60 @@ def ask_previous_result() -> int:
         print("‘예’ 또는 ‘아니요’로 입력해 주세요.")
 
 
-def predict_memory_rate(model) -> None:
-    """단원 정보를 입력받아 예상 기억률과 복습 위험도를 출력합니다."""
-    print("\n--- 단원별 기억 유지율 예측 ---")
+def ask_difficulty() -> int:
+    """모델 학습 데이터와 같은 범위인 1~5의 난이도를 입력받습니다."""
+    while True:
+        difficulty = ask_integer("난이도 (1~5): ", minimum=1)
+        if difficulty <= 5:
+            return difficulty
+        print("난이도는 1부터 5까지 입력해 주세요.")
+
+
+def collect_unit_data(label: str = "") -> dict:
+    """한 단원의 입력 정보를 모아 딕셔너리로 돌려줍니다."""
+    if label:
+        print(f"\n--- {label} ---")
+
     subject = ask_non_empty("과목명: ")
     topic = ask_non_empty("단원명: ")
     hours_since_last = ask_elapsed_hours()
     review_count = ask_integer("누적 복습 횟수: ")
-
-    while True:
-        difficulty = ask_integer("난이도 (1~5): ", minimum=1)
-        if difficulty <= 5:
-            break
-        print("난이도는 1부터 5까지 입력해 주세요.")
-
+    difficulty = ask_difficulty()
     prev_correct = ask_previous_result()
 
+    return {
+        "subject": subject,
+        "topic": topic,
+        "hours_since_last": hours_since_last,
+        "review_count": review_count,
+        "difficulty": difficulty,
+        "prev_correct": prev_correct,
+    }
+
+
+def predict_retention(model, unit: dict) -> float:
+    """한 단원의 정보를 학습된 모델에 넣고 예상 기억률을 반환합니다."""
     # 입력 열의 이름과 순서는 train.py에서 사용한 데이터와 맞춥니다.
     features = pd.DataFrame(
         [
             {
-                "hours_since_last": hours_since_last,
-                "review_count": review_count,
-                "difficulty": difficulty,
-                "prev_correct": prev_correct,
+                "hours_since_last": unit["hours_since_last"],
+                "review_count": unit["review_count"],
+                "difficulty": unit["difficulty"],
+                "prev_correct": unit["prev_correct"],
             }
         ]
     )
     predicted_rate = float(model.predict(features)[0])
     # 회귀 모델이 0~100 범위를 벗어난 값을 내면 백분율 범위로 제한합니다.
-    predicted_rate = max(0.0, min(100.0, predicted_rate))
+    return max(0.0, min(100.0, predicted_rate))
+
+
+def predict_memory_rate(model) -> None:
+    """단원 정보를 입력받아 예상 기억률과 복습 위험도를 출력합니다."""
+    print("\n--- 단원별 기억 유지율 예측 ---")
+    unit = collect_unit_data()
+    predicted_rate = predict_retention(model, unit)
 
     if predicted_rate <= 50:
         risk = "높음"
@@ -136,12 +160,83 @@ def predict_memory_rate(model) -> None:
         advice = "기억 유지율이 양호합니다. 평소 복습 계획을 이어가세요."
 
     print("\n--- 예측 결과 ---")
-    print(f"과목: {subject}")
-    print(f"단원: {topic}")
+    print(f"과목: {unit['subject']}")
+    print(f"단원: {unit['topic']}")
     print(f"현재 예상 기억 유지율: {predicted_rate:.1f}%")
     print(f"복습 시급도(망각 위험): {risk}")
     print(advice)
     print("참고: 학습 데이터에 기반한 예상치이며 실제 기억률과 다를 수 있습니다.")
+
+
+def allocate_review_minutes(units: list[dict], total_minutes: int) -> None:
+    """우선순위에 따라 오늘 복습 시간을 단원별로 나눕니다."""
+    # 기억률이 낮은 순, 난이도가 높은 순으로 정렬합니다.
+    prioritized_units = sorted(
+        units,
+        key=lambda unit: (unit["predicted_rate"], -unit["difficulty"]),
+    )
+
+    # 망각 위험도와 난이도를 곱해 각 단원의 복습 시간 가중치를 계산합니다.
+    weights = [
+        (100 - unit["predicted_rate"]) * unit["difficulty"]
+        for unit in prioritized_units
+    ]
+    total_weight = sum(weights)
+
+    if total_weight == 0:
+        # 모든 단원의 예상 기억률이 100%이면 위험도 가중치가 모두 0이므로 동일하게 나눕니다.
+        print("모든 단원의 예상 기억률이 100%여서 복습 시간을 동일하게 배분합니다.")
+        weights = [1] * len(prioritized_units)
+        total_weight = len(prioritized_units)
+
+    # 총 시간을 가중치 비율로 나눈 뒤, 남는 정수 분은 소수점이 큰 순서로 배정합니다.
+    exact_shares = [
+        total_minutes * weight / total_weight
+        for weight in weights
+    ]
+    allocated_minutes = [int(share) for share in exact_shares]
+    remaining_minutes = total_minutes - sum(allocated_minutes)
+    remainder_order = sorted(
+        range(len(prioritized_units)),
+        key=lambda index: exact_shares[index] - allocated_minutes[index],
+        reverse=True,
+    )
+    for index in remainder_order[:remaining_minutes]:
+        allocated_minutes[index] += 1
+
+    for unit, minutes in zip(prioritized_units, allocated_minutes):
+        unit["allocated_minutes"] = minutes
+
+    print(f"\n--- 오늘의 우선 복습 목록 (총 {total_minutes}분) ---")
+    print("순위 | 과목 / 단원 | 예상 기억률 | 난이도 | 배정 시간")
+    print("-" * 68)
+    for rank, unit in enumerate(prioritized_units, start=1):
+        allocated = unit["allocated_minutes"]
+        print(
+            f"{rank:>2}. {unit['subject']} / {unit['topic']} | "
+            f"{unit['predicted_rate']:.1f}% | "
+            f"{unit['difficulty']}/5 | {allocated}분"
+        )
+
+    print(
+        "배정 기준: 단원 별 위험도와 난이도에 비례"
+    )
+
+
+def create_daily_review_plan(model) -> None:
+    """여러 단원의 우선순위를 정하고 오늘의 복습 일정을 출력합니다."""
+    print("\n--- 오늘의 우선 복습 목록 만들기 ---")
+    total_minutes = ask_integer("오늘 확보 가능한 총 복습 시간(분): ", minimum=1)
+    unit_count = ask_integer("복습할 과목·단원 수: ", minimum=1)
+
+    units = []
+    for index in range(1, unit_count + 1):
+        unit = collect_unit_data(f"{index}/{unit_count}번째 단원 정보")
+        unit["predicted_rate"] = predict_retention(model, unit)
+        units.append(unit)
+
+    allocate_review_minutes(units, total_minutes)
+    print("참고: 기억률은 학습 데이터에 기반한 예상치이며 실제 기억률과 다를 수 있습니다.")
 
 
 def main() -> None:
@@ -159,16 +254,19 @@ def main() -> None:
     while True:
         print("\n=== 학습 도우미 ===")
         print("1. 단원별 기억 유지율 및 망각 위험 예측")
+        print("2. 오늘의 우선 복습 목록 만들기")
         print("0. 종료")
         choice = input("메뉴를 선택하세요: ").strip()
 
         if choice == "1":
             predict_memory_rate(model)
+        elif choice == "2":
+            create_daily_review_plan(model)
         elif choice == "0":
             print("프로그램을 종료합니다.")
             break
         else:
-            print("올바른 메뉴 번호를 입력해 주세요 (1 또는 0).")
+            print("올바른 메뉴 번호를 입력해 주세요 (1, 2 또는 0).")
 
 
 if __name__ == "__main__":
